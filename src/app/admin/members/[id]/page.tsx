@@ -2,12 +2,12 @@ import Link from "next/link";
 import { cookies } from "next/headers";
 import { notFound } from "next/navigation";
 import { adminDb, requireStaff, UUID, type Profile } from "@/lib/supabase";
-import { ageOf, GENDERS, inr, LOGIN_EMAIL_DOMAIN, payMethod, planName, recentGymDates, reminderText, type Plan } from "@/lib/gym";
+import { ageOf, GENDERS, inr, LOGIN_EMAIL_DOMAIN, owed, payMethod, planName, recentGymDates, reminderText, type Plan } from "@/lib/gym";
 import { photoUrl } from "@/lib/photo";
 import { Attendance } from "@/components/attendance";
 import { Avatar, Empty, Panel, SESSION_LABEL } from "../../kit";
 import { FollowUpQueue } from "../../follow-ups/queue";
-import { Desk, DeletePlanButton, MemberPhotoForm, MemberTools, EditPlanForm, RenewButton, WhatsAppButton } from "../../ui";
+import { CollectBalance, Desk, DeletePlanButton, MemberPhotoForm, MemberTools, EditPlanForm, RenewButton, WhatsAppButton } from "../../ui";
 import { deskRef, trainersFor } from "../../data";
 
 export const metadata = { title: "Member — Stars Gym admin" };
@@ -15,9 +15,10 @@ export const metadata = { title: "Member — Stars Gym admin" };
 export const maxDuration = 60;
 
 
-type Sub = { id: string; status: string; method: string; cash_paise: number | null; starts_on: string | null; ends_on: string | null; amount_paise: number; trainer_id: string | null; created_at: string; paid_at: string | null; plans: Plan };
+type Sub = { id: string; status: string; method: string; cash_paise: number | null; paid_paise: number | null; balance_due_on: string | null; starts_on: string | null; ends_on: string | null; amount_paise: number; trainer_id: string | null; created_at: string; paid_at: string | null; plans: Plan };
 type Visit = { day: string; session: string; created_at: string };
 type LogRow = { at: string; actor_name: string | null; action: string; detail: string | null };
+type Balance = { amount_paise: number; method: "cash" | "upi_qr"; at: string; sub_id: string };
 type Event = { at: string; kind: "paid" | "visit" | "desk"; title: string; sub?: string };
 // plan dates can be years apart, so they carry the year
 const fullDay = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
@@ -31,7 +32,7 @@ export default async function MemberPage({ params }: PageProps<"/admin/members/[
 
   const [{ data: member }, subs, visits, streak, ref, log] = await Promise.all([
     supabase.from("profiles").select("*").eq("id", id).maybeSingle<Profile>(),
-    supabase.from("subscriptions").select("id,status,method,cash_paise,starts_on,ends_on,amount_paise,trainer_id,created_at,paid_at,plans(*)").eq("user_id", id).order("created_at", { ascending: false }),
+    supabase.from("subscriptions").select("id,status,method,cash_paise,paid_paise,balance_due_on,starts_on,ends_on,amount_paise,trainer_id,created_at,paid_at,plans(*)").eq("user_id", id).order("created_at", { ascending: false }),
     supabase.from("checkins").select("day,session,created_at").eq("user_id", id).gte("day", days[0]),
     supabase.rpc("current_streak", { uid: id }),
     deskRef(),
@@ -44,6 +45,11 @@ export default async function MemberPage({ params }: PageProps<"/admin/members/[
   const photo = await photoUrl(member.photo_path);
 
   const plans = (subs.data ?? []) as unknown as Sub[];
+  // balances collected at the desk (service key only; until the table exists the query errors and the staff log stands in)
+  const subIds = plans.map((p) => p.id);
+  const ledger = subIds.length ? await adminDb().from("balance_payments").select("amount_paise,method,at,sub_id").in("sub_id", subIds).order("at", { ascending: false }).limit(40) : null;
+  const ledgerOk = !!ledger && !ledger.error;
+  const balances = ledgerOk ? ((ledger!.data ?? []) as Balance[]) : [];
   const v = (visits.data ?? []) as Visit[];
   const b = ref.branches;
   const paid = plans.filter((p) => p.status === "active" && p.ends_on);
@@ -53,7 +59,8 @@ export default async function MemberPage({ params }: PageProps<"/admin/members/[
   const lastEnd = paid.reduce<string | null>((max, p) => (!max || p.ends_on! > max ? p.ends_on! : max), null);
   const daysLeft = current && lastEnd ? Math.round((Date.parse(lastEnd) - Date.parse(today)) / 864e5) + 1 : 0;
   const firstStart = paid.reduce<string | null>((min, p) => (p.starts_on && (!min || p.starts_on < min) ? p.starts_on : min), null);
-  const totalPaid = paid.reduce((sum, p) => sum + p.amount_paise, 0);
+  const totalPaid = paid.reduce((sum, p) => sum + p.amount_paise - owed(p), 0);
+  const totalOwed = paid.reduce((sum, p) => sum + owed(p), 0);
   const lastGym = paid.find((p) => p.plans.track !== "personal_training" && p.plans.duration_days > 1);
   const age = ageOf(member);
   const facts = [b.find((x) => x.id === member.home_branch_id)?.name, GENDERS.find(([g]) => g === member.gender)?.[1], age != null && `${age} yrs`].filter(Boolean).join(" · ");
@@ -65,9 +72,10 @@ export default async function MemberPage({ params }: PageProps<"/admin/members/[
   const streakDays = (streak.data as number) ?? 0;
   // one story, newest first: payments, visits, and what the desk did (sales are already in as payments)
   const timeline: Event[] = [
-    ...paid.filter((p) => p.paid_at).map((p) => ({ at: p.paid_at!, kind: "paid" as const, title: `Paid ${inr(p.amount_paise)} · ${planName(p.plans)}`, sub: payMethod(p) })),
+    ...paid.filter((p) => p.paid_at).map((p) => ({ at: p.paid_at!, kind: "paid" as const, title: `Paid ${inr(p.amount_paise - owed(p))}${owed(p) ? ` of ${inr(p.amount_paise)}` : ""} · ${planName(p.plans)}`, sub: payMethod(p) })),
+    ...balances.map((x) => ({ at: x.at, kind: "paid" as const, title: `Balance ${inr(x.amount_paise)} · ${planName(plans.find((p) => p.id === x.sub_id)!.plans)}`, sub: x.method === "upi_qr" ? "UPI" : "Cash" })),
     ...v.map((x) => ({ at: x.created_at, kind: "visit" as const, title: `Checked in · ${SESSION_LABEL[x.session] ?? x.session}` })),
-    ...((log?.data ?? []) as LogRow[]).filter((l) => !["Sold plan", "Created order"].includes(l.action))
+    ...((log?.data ?? []) as LogRow[]).filter((l) => !["Sold plan", "Created order", ...(ledgerOk ? ["Balance received"] : [])].includes(l.action))
       .map((l) => ({ at: l.at, kind: "desk" as const, title: l.detail ? `${l.action}: ${l.detail}` : l.action, sub: l.actor_name ?? undefined })),
   ].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 25);
   const stamp = (iso: string) => new Date(iso).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata" });
@@ -78,6 +86,7 @@ export default async function MemberPage({ params }: PageProps<"/admin/members/[
     ["Plan", current ? planName(current.plans) : lastGym ? planName(lastGym.plans) : "None yet"],
     ...(current?.starts_on ? [["Started", fullDay(current.starts_on)] as [string, string]] : []),
     [current ? "Valid till" : "Ended", lastEnd ? fullDay(lastEnd) : "—"],
+    ...(totalOwed ? [["Balance due", inr(totalOwed)] as [string, string]] : []),
     ["Visits · 30 days", String(new Set(v.map((x) => x.day)).size)],
     ["Last visit", lastVisit ? (lastVisit === today ? "Today" : ((n) => (n === 1 ? "Yesterday" : `${n} days ago`))(Math.round((Date.parse(today) - Date.parse(lastVisit)) / 864e5))) : "Not in 30 days"],
     ["Streak", `${streakDays} day${streakDays === 1 ? "" : "s"}`],
@@ -124,13 +133,15 @@ export default async function MemberPage({ params }: PageProps<"/admin/members/[
                 <li key={p.id} className="flex flex-wrap items-center gap-3 px-5 py-3">
                   <span className="min-w-0 flex-1">
                     <span className="block font-bold">{planName(p.plans)} · {inr(p.amount_paise)}</span>
+                    {p.status === "active" && owed(p) > 0 && <span className="block text-sm font-semibold text-redtext">{inr(p.amount_paise - owed(p))} paid · {inr(owed(p))} due{p.balance_due_on ? ` by ${fullDay(p.balance_due_on)}` : ""}</span>}
                     <span className="block text-sm text-ash">{p.starts_on ? `${fullDay(p.starts_on)} – ${fullDay(p.ends_on!)}` : "Not started"} · {payMethod(p)}</span>
                   </span>
                   <span className={`rounded-full border px-3 py-1 text-xs font-bold tracking-wider uppercase ${state === "Active" ? "border-red text-redtext" : state === "Awaiting payment" ? "border-red bg-redwash" : "border-line text-ash"}`}>{state}</span>
+                  {p.status === "active" && owed(p) > 0 && <CollectBalance id={p.id} due={owed(p)} />}
                   {p.status === "pending" && <Link href={`/pay/${p.id}`} className="text-sm font-bold text-redtext hover:text-chalk">Take payment</Link>}
                   {p.status !== "cancelled" && <DeletePlanButton sub={p} unpaid={p.status === "pending"} />}
                   {p.status === "active" && p.starts_on && p.plans.duration_days > 1 && state !== "Ended" && (
-                    <EditPlanForm key={`${p.plans.id}-${p.starts_on}-${p.ends_on}-${p.amount_paise}-${p.trainer_id}`} sub={{ ...p, starts_on: p.starts_on }} />
+                    <EditPlanForm key={`${p.plans.id}-${p.starts_on}-${p.ends_on}-${p.amount_paise}-${p.paid_paise}-${p.balance_due_on}-${p.trainer_id}`} sub={{ ...p, starts_on: p.starts_on }} />
                   )}
                 </li>
               );

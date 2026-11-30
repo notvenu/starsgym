@@ -210,6 +210,14 @@ const METHOD: Record<string, string> = { razorpay: "Online", upi_qr: "UPI", cash
 export const payMethod = (p: { method: string; amount_paise: number; cash_paise?: number | null }) =>
   p.cash_paise ? `${METHOD[p.method] ?? p.method} ${inr(p.amount_paise - p.cash_paise)} + Cash ${inr(p.cash_paise)}` : (METHOD[p.method] ?? p.method);
 
+/** Part payment: what the member still owes on a plan. `paid_paise` null = paid in full (the usual case). */
+export const owed = (s: { amount_paise: number; paid_paise?: number | null }) => (s.paid_paise == null ? 0 : Math.max(0, s.amount_paise - s.paid_paise));
+
+/** WhatsApp nudge for a part-paid plan's balance. */
+export const balanceText = (name: string, plan: Pick<Plan, "track" | "duration_days"> | null | undefined, due: number, dueOn?: string | null) =>
+  [`🏋️ *STARS GYM Balance Reminder*`, "", `Hi *${name || "there"}*,`, ...(plan ? ["", `📋 Plan: *${planLabel(plan)}*`] : []), `💰 Balance due: *${inr(due)}*`,
+    ...(dueOn ? [`📅 Due by: *${dueOn.split("-").reverse().join("/")}*`] : []), "", "Please clear it at the desk or by UPI. Thank you!", "- STARS GYM Management"].join("\n");
+
 export const hhmm = (t: string) => t.slice(0, 5);
 
 /** What the customer saved on the plan itself: its list price minus what they were charged for it (admission is

@@ -9,7 +9,7 @@ import { redirect, unstable_rethrow } from "next/navigation";
 import { adminDb, allRows, requireAdmin, requireStaff, UUID, type Profile } from "@/lib/supabase";
 import { emailAll } from "@/lib/email";
 import { formPhoto, removePhoto, saveProof, uploadPhoto } from "@/lib/photo";
-import { accountText, cancelText, CUSTOM_DAYS, customPrice, gymDate, gymDateIn, inr, isStandard, loginEmail, markupOf, OFFER_LENGTHS, planEnd, planName, prettyDay, readMemberDetails, reminderText, trainerFee, TRACKS, UPI_ID, waLink, waNumber, type Plan, type Track } from "@/lib/gym";
+import { accountText, cancelText, CUSTOM_DAYS, customPrice, gymDate, gymDateIn, inr, isStandard, loginEmail, markupOf, OFFER_LENGTHS, owed, planEnd, planName, prettyDay, readMemberDetails, reminderText, trainerFee, TRACKS, UPI_ID, waLink, waNumber, type Plan, type Track } from "@/lib/gym";
 import { logAction } from "@/lib/log";
 import { notifyAfter } from "@/lib/push";
 import { siteOrigin } from "@/lib/pass";
@@ -27,7 +27,7 @@ export type Created = {
   saveError?: string; // the account was made but its details or photo didn't save (fix them from Edit; never re-create it)
   wa?: string;
 };
-export type SoldPlan = { label: string; amount: number; state: "paid" | "pay"; subId: string; endsOn: string | null; plan: Pick<Plan, "track" | "duration_days"> | null };
+export type SoldPlan = { label: string; amount: number; due?: number; state: "paid" | "pay"; subId: string; endsOn: string | null; plan: Pick<Plan, "track" | "duration_days"> | null };
 
 /** The member's WhatsApp link, their membership message ready (same layout as the expiry reminder). No phone / no end date: none. */
 async function profileWa(userId: string, text: (name: string) => string) {
@@ -44,6 +44,9 @@ const cancelWa = async (subId: string, userId: string, title: string, note: stri
 /** After a sale: the first plan that's paid and running (a QR order isn't — the desk is shown the QR instead). */
 const saleWa = (userId: string, sold: SoldPlan[], title: string, note: string, extra = "") => {
   const p = sold.find((x) => x.state === "paid");
+  // part payment: the member's message says what was received and what's still owed
+  const owing = sold.reduce((n, x) => n + (x.state === "paid" ? x.due ?? 0 : 0), 0);
+  if (owing) extra = [`💰 Received: *${inr(sold.reduce((n, x) => n + (x.state === "paid" ? x.amount - (x.due ?? 0) : 0), 0))}*\n⏳ Balance due: *${inr(owing)}*`, extra].filter(Boolean).join("\n\n");
   if (p) return memberWa(userId, p.plan, p.endsOn, title, note, extra); // ponytail: membership + PT sends one message (the membership's), not two
   return extra ? profileWa(userId, (name) => `Hi *${name || "there"}*, welcome to *STARS GYM*! 🏋️\n\n${extra}`) : undefined; // new account, nothing paid yet
 };
@@ -152,6 +155,42 @@ export async function cancelSub(subId: string): Promise<Result> {
   if (error) return { error: error.message };
   if (data) await logAction(me, "Cancelled order", { memberId: data.user_id, detail: inr(data.amount_paise) });
   return { ...done("Cancelled"), wa: data ? await cancelWa(subId, data.user_id, "Order Cancelled", "Your membership order has been cancelled — no payment is due.") : undefined };
+}
+
+/** Desk: take some or all of a part-paid plan's balance. Paying it all off clears it (paid_paise back to null = paid in full);
+ *  paying some leaves the rest owed, optionally with a new due date. Logged. */
+export async function collectBalance(_: Result, form: FormData): Promise<Result> {
+  return guard("collectBalance", async () => {
+    const { supabase, profile: me, branchId } = await requireStaff();
+    const subId = s(form, "id");
+    if (!UUID.test(subId) || !(await sees(supabase, "subscriptions", subId, branchId))) return NOT_YOURS;
+    const db = adminDb();
+    const { data: sub } = await db.from("subscriptions").select("user_id,branch_id,amount_paise,paid_paise,balance_due_on").eq("id", subId).eq("status", "active").maybeSingle();
+    const due = sub ? owed(sub) : 0;
+    if (!sub || due <= 0) return { error: "Nothing is owed on this plan." };
+    const method = s(form, "method");
+    if (method !== "cash" && method !== "upi_qr") return { error: "Pick cash or UPI." };
+    const via = method === "cash" ? "cash" : "UPI";
+    const got = Math.round(Number(s(form, "amount")) * 100);
+    if (!(got > 0) || got > due) return { error: `Enter an amount up to ${inr(due)}.` };
+    const left = due - got;
+    const nextDue = s(form, "balance_due_on");
+    if (left > 0 && nextDue && (!/^\d{4}-\d{2}-\d{2}$/.test(nextDue) || nextDue < gymDate() || nextDue > gymDateIn(365))) return { error: "Pick a due date from today up to a year ahead." };
+    const { data: updated, error } = await db.from("subscriptions").update(left > 0
+      ? { paid_paise: sub.amount_paise - left, ...(nextDue && { balance_due_on: nextDue }) }
+      : { paid_paise: null, balance_due_on: null }).eq("id", subId).eq("paid_paise", sub.paid_paise).select("id");
+    if (error) return { error: error.message };
+    if (!updated?.length) return { error: "This balance just changed — reload and check before collecting again." };
+    // ledger row: how it came in and who took it. If it can't be written, put the plan back as it was.
+    const { error: ledgerError } = await db.from("balance_payments").insert({ sub_id: subId, amount_paise: got, method, branch_id: sub.branch_id, actor_id: me.id });
+    if (ledgerError) {
+      const { error: restoreError } = await db.from("subscriptions").update({ paid_paise: sub.paid_paise, balance_due_on: sub.balance_due_on }).eq("id", subId);
+      if (restoreError) console.error("[desk] collectBalance restore failed:", restoreError);
+      return { error: `Couldn't record the payment: ${ledgerError.message}` };
+    }
+    await logAction(me, "Balance received", { memberId: sub.user_id, branchId: sub.branch_id, detail: `${inr(got)} ${via}${left > 0 ? ` · ${inr(left)} still due` : " · paid in full"}` });
+    return done(left > 0 ? `${inr(got)} received · ${inr(left)} still due` : "Paid in full");
+  });
 }
 
 /** The start date the desk picked: blank = automatic (today, or the day after their current plan ends). Up to 3 months
@@ -286,12 +325,12 @@ async function renewMemberRun(_: Result, form: FormData): Promise<Result> {
   return { ok: `Renewed · ${sold.map((x) => `${x.label}${x.endsOn ? ` till ${prettyDay(x.endsOn)}` : ""}`).join(" + ")}`, wa: await saleWa(userId, sold, "Membership Renewed", "Thank you for renewing — your membership is active. 💪") };
 }
 
-export type EditableSub = { id: string; starts_on: string; ends_on: string; amount_paise: number; trainer_id: string | null; plans: Plan };
+export type EditableSub = { id: string; starts_on: string; ends_on: string; amount_paise: number; paid_paise: number | null; balance_due_on: string | null; trainer_id: string | null; plans: Plan };
 /** The member's paid plans that are running or booked (what the desk's "Edit plan" lists). RLS keeps staff to their branch. */
 export async function editablePlans(userId: string): Promise<EditableSub[]> {
   const { supabase } = await requireStaff();
   if (!UUID.test(userId)) return [];
-  const { data } = await supabase.from("subscriptions").select("id,starts_on,ends_on,amount_paise,trainer_id,plans(*)")
+  const { data } = await supabase.from("subscriptions").select("id,starts_on,ends_on,amount_paise,paid_paise,balance_due_on,trainer_id,plans(*)")
     .eq("user_id", userId).eq("status", "active").gte("ends_on", gymDate()).not("starts_on", "is", null).order("starts_on");
   return ((data ?? []) as unknown as EditableSub[]).filter((s) => s.plans?.duration_days > 1); // day passes / trials: nothing to edit
 }
@@ -311,7 +350,7 @@ export async function editPlan(_: Result, form: FormData): Promise<Result> {
   const trainerId = s(form, "trainer_id") || null;
   if (trainerId && !UUID.test(trainerId)) return { error: "Pick a trainer from the list." };
   const db = adminDb();
-  const { data: sub } = await db.from("subscriptions").select("user_id,branch_id,starts_on,ends_on,amount_paise,plans(*)").eq("id", subId).eq("status", "active").maybeSingle();
+  const { data: sub } = await db.from("subscriptions").select("user_id,branch_id,starts_on,ends_on,amount_paise,cash_paise,paid_paise,balance_due_on,plans(*)").eq("id", subId).eq("status", "active").maybeSingle();
   if (!sub) return { error: "Only a paid plan can be edited." };
   const { data: plan } = UUID.test(planId) ? await db.from("plans").select("*").eq("id", planId).maybeSingle<Plan>() : { data: null };
   if (!plan) return { error: "Pick a plan." };
@@ -322,9 +361,25 @@ export async function editPlan(_: Result, form: FormData): Promise<Result> {
   if (end.error) return { error: end.error };
   const ends = end.end ?? planEnd(picked.start, plan.duration_days);
   const amount = Math.round(price * 100);
+  // part payment: "received so far" blank, or the full price (or more), means paid in full
+  const gotRaw = s(form, "received");
+  if (gotRaw !== "" && !(Number(gotRaw) >= 0)) return { error: "Received must be zero or more." };
+  const dueRaw = s(form, "balance_due_on");
+  if (dueRaw && !/^\d{4}-\d{2}-\d{2}$/.test(dueRaw)) return { error: "Check the balance due date." };
+  let got: number | null = gotRaw === "" ? null : Math.round(Number(gotRaw) * 100);
+  if (got !== null && got >= amount) got = null;
+  // a cash + UPI split records its cash part against the full price: owing on top of it would make the UPI part wrong
+  if (got !== null && sub.cash_paise) return { error: "A cash + UPI payment can't be made a part payment — delete the plan and sell it again." };
+  // can't go below the balance payments already in the ledger (a missing table counts as 0)
+  const { data: ledger, error: ledgerError } = await db.from("balance_payments").select("amount_paise").eq("sub_id", subId);
+  const ledgerSum = ledgerError ? 0 : (ledger ?? []).reduce((t, r) => t + Number(r.amount_paise), 0);
+  if (amount < ledgerSum) return { error: `The price can't be less than the ${inr(ledgerSum)} already collected as balance payments.` };
+  if (got !== null && got < ledgerSum) return { error: `Received can't be less than the ${inr(ledgerSum)} already collected as balance payments.` };
+  const due = got === null ? null : dueRaw || null;
+  const partChanged = got !== (sub.paid_paise ?? null) || due !== (sub.balance_due_on ?? null);
   const { error } = await db
     .from("subscriptions")
-    .update({ plan_id: plan.id, starts_on: picked.start, ends_on: ends, amount_paise: amount, ...(isPt && { trainer_id: trainerId }) })
+    .update({ plan_id: plan.id, starts_on: picked.start, ends_on: ends, amount_paise: amount, ...(partChanged && { paid_paise: got, balance_due_on: due }), ...(isPt && { trainer_id: trainerId }) })
     .eq("id", subId);
   if (error) return { error: error.message };
   const changes = [
@@ -332,10 +387,13 @@ export async function editPlan(_: Result, form: FormData): Promise<Result> {
     sub.starts_on !== picked.start && `start ${sub.starts_on ? prettyDay(sub.starts_on) : "—"} → ${prettyDay(picked.start)}`,
     sub.ends_on !== ends && `end ${sub.ends_on ? prettyDay(sub.ends_on) : "—"} → ${prettyDay(ends)}`,
     sub.amount_paise !== amount && `${inr(sub.amount_paise)} → ${inr(amount)}`,
+    partChanged && (got === null ? "paid in full" : `received ${inr(got)}, ${inr(amount - got)} due${due ? ` by ${prettyDay(due)}` : ""}`),
   ].filter(Boolean).join(" · ");
   await logAction(me, "Edited plan", { memberId: sub.user_id, branchId: sub.branch_id, detail: changes || "trainer" });
-  const wa = await memberWa(sub.user_id, plan, ends, "Membership Updated", "Your membership details have been updated. 💪");
-  return { ...done(`Plan saved · ${prettyDay(picked.start)} – ${prettyDay(ends)}`), wa };
+  // the member's message carries the money as it now stands (amount, received, balance), not just the dates
+  const money = [`💰 Amount: *${inr(amount)}*`, ...(got !== null ? [`✅ Received: *${inr(got)}*`, `⏳ Balance due: *${inr(amount - got)}*${due ? ` by *${due.split("-").reverse().join("/")}*` : ""}`] : [])].join("\n");
+  const wa = await memberWa(sub.user_id, plan, ends, "Membership Updated", `Your membership details have been updated. 💪${changes ? `\n✏️ ${changes}` : ""}`, money);
+  return { ...done(`Plan saved · ${prettyDay(picked.start)} – ${prettyDay(ends)}${changes ? ` · ${changes}` : ""}`), wa };
 }
 
 /** Owner only. Deletes the member's account, plans, visits and photo. Staff and admin accounts can't be deleted here. */
@@ -441,6 +499,11 @@ async function sellPlans(supabase: Db, me: Profile, userId: string, branchId: st
   if (pay === "qr" && items.length > 1) return { error: "With personal training, take the payment at the desk (cash or UPI) — a QR covers one plan." };
   const cash = pay === "split" ? Math.round(Number(s(form, "cash")) * 100) : null;
   if (cash !== null && !(cash > 0)) return { error: "Enter the cash part of the payment." };
+  // part payment: only some of the total received now (cash or UPI), the rest owed — see paid_paise
+  const partPaid = s(form, "part_paid") === "" ? null : Math.round(Number(s(form, "part_paid")) * 100);
+  if (partPaid !== null && (!(partPaid > 0) || !["cash", "upi_paid"].includes(pay))) return { error: "Enter the amount received now (cash or UPI) for a part payment." };
+  const dueOn = s(form, "balance_due_on");
+  if (partPaid !== null && dueOn && (!/^\d{4}-\d{2}-\d{2}$/.test(dueOn) || dueOn < gymDate() || dueOn > gymDateIn(365))) return { error: "Pick a balance due date from today up to a year ahead." };
   const picked = pickedStart(form);
   if (picked.error) return { error: picked.error };
   const end = pickedEnd(form, picked.start ?? gymDate()); // the desk's end date: the first item (membership, or PT alone)
@@ -457,7 +520,7 @@ async function sellPlans(supabase: Db, me: Profile, userId: string, branchId: st
   if (proof.error) return { error: proof.error };
 
   // 1. the orders, unpaid
-  type Made = { plan: SoldPlan["plan"]; id: string; item: SaleItem; fee: number; adm: number; standard: number; total: number; discounted: boolean; label: string; method?: string; cashPart?: number | null };
+  type Made = { plan: SoldPlan["plan"]; id: string; item: SaleItem; fee: number; adm: number; standard: number; total: number; discounted: boolean; label: string; method?: string; cashPart?: number | null; got?: number | null };
   const made: Made[] = [];
   const dropAll = () => Promise.all(made.map((m) => adminDb().from("subscriptions").update({ status: "cancelled" }).eq("id", m.id).eq("status", "pending")));
   for (const i of items) {
@@ -487,8 +550,18 @@ async function sellPlans(supabase: Db, me: Profile, userId: string, branchId: st
     await dropAll();
     return { error: "The cash part must be less than the total — otherwise pick Cash received." };
   }
+  if (partPaid !== null && partPaid >= grand) {
+    await dropAll();
+    return { error: "The amount received must be less than the total — otherwise it's a full payment." };
+  }
   let left = cash ?? 0;
+  let gotLeft = partPaid ?? 0;
   for (const m of made) {
+    if (partPaid !== null) { // the received money covers the membership first, then the PT
+      const g = Math.min(gotLeft, m.total);
+      gotLeft -= g;
+      m.got = g < m.total ? g : null;
+    }
     const part = pay === "split" ? Math.min(left, m.total) : pay === "cash" ? m.total : 0;
     if (pay === "split") left -= part;
     m.method = pay === "cash" || (pay === "split" && part >= m.total) ? "cash" : "upi_qr";
@@ -503,6 +576,7 @@ async function sellPlans(supabase: Db, me: Profile, userId: string, branchId: st
         admission_paise: m.adm,
         method: m.method,
         cash_paise: m.cashPart ?? null,
+        ...(m.got != null && { paid_paise: m.got, balance_due_on: dueOn || null }), // only on a part payment: sales work before the columns exist
         ...(m.item.trainerId && { trainer_id: m.item.trainerId }),
         ...(picked.start && { starts_on: picked.start }), // paid later: Mark paid keeps it
       })
@@ -517,8 +591,8 @@ async function sellPlans(supabase: Db, me: Profile, userId: string, branchId: st
   const out: SoldPlan[] = [];
   for (const m of made) {
     const what = `${m.label} · ${inr(m.total)}${m.discounted ? ` (standard ${inr(m.standard)})` : ""}`;
-    const sold = { label: m.label, amount: m.total, subId: m.id, endsOn: null, plan: m.plan };
-    logSoon(me, pay === "qr" ? "Created order" : "Sold plan", { memberId: userId, branchId, detail: `${what} · ${m.method === "cash" ? "cash" : m.cashPart ? "cash + UPI" : "UPI"}` });
+    const sold = { label: m.label, amount: m.total, due: m.got != null ? m.total - m.got : 0, subId: m.id, endsOn: null, plan: m.plan };
+    logSoon(me, pay === "qr" ? "Created order" : "Sold plan", { memberId: userId, branchId, detail: `${what} · ${m.method === "cash" ? "cash" : m.cashPart ? "cash + UPI" : "UPI"}${m.got != null ? ` · part paid ${inr(m.got)}, ${inr(m.total - m.got)} due` : ""}` });
     if (pay === "qr") {
       out.push({ ...sold, state: "pay" });
       continue;
@@ -535,7 +609,7 @@ async function sellPlans(supabase: Db, me: Profile, userId: string, branchId: st
     out.push({ ...sold, state: "paid", endsOn: dates.ends ?? null });
   }
   const paid = out.filter((x) => x.state === "paid");
-  if (paid.length) notifyAfter([userId], { title: "Payment confirmed", body: `${paid.map((x) => x.label).join(" + ")} · ${inr(paid.reduce((n, x) => n + x.amount, 0))} — your pass is ready.`, url: `/pass/${paid[0].subId}`, tag: `paid-${paid[0].subId}` });
+  if (paid.length) notifyAfter([userId], { title: "Payment confirmed", body: `${paid.map((x) => x.label).join(" + ")} · ${inr(paid.reduce((n, x) => n + x.amount - (x.due ?? 0), 0))} received${paid.some((x) => x.due) ? `, ${inr(paid.reduce((n, x) => n + (x.due ?? 0), 0))} due` : ""} — your pass is ready.`, url: `/pass/${paid[0].subId}`, tag: `paid-${paid[0].subId}` });
   return out;
 }
 
@@ -661,9 +735,11 @@ async function adminSaveMemberRun(_: Result, form: FormData): Promise<Result> {
   const age = Number(s(form, "age")) || null;
   if (age !== null && !(Number.isInteger(age) && age >= 1 && age <= 120)) return { error: "Check the age." };
   // through the desk's own session, so branch rules hold (RLS: staff only change their branch's members)
+  const { data: before } = await supabase.from("profiles").select("*").eq("id", userId).maybeSingle();
+  const next = { full_name, ...read.details, home_branch_id: branchId ?? (s(form, "home_branch_id") || null) };
   const { data: saved, error } = await supabase
     .from("profiles")
-    .update({ full_name, ...read.details, home_branch_id: branchId ?? (s(form, "home_branch_id") || null) }) // staff can't move members away
+    .update(next) // staff can't move members away
     .eq("id", userId)
     .select("id");
   if (error) return { error: error.message };
@@ -672,8 +748,13 @@ async function adminSaveMemberRun(_: Result, form: FormData): Promise<Result> {
   // key, only after the update above proved this desk may edit this member
   const ageSave = await adminDb().from("profiles").update({ age }).eq("id", userId);
   if (ageSave.error) return { error: ageSave.error.message };
-  logSoon(me, "Edited member details", { memberId: userId, memberName: full_name });
-  return { ok: "Saved" }; // the form refreshes the page in the background (re-rendering every member here made Save slow)
+  // what actually changed, as the desk reads it: "Phone 9999 → 8888 · Name …" (branch is an id, so just named)
+  const label = (k: string) => (k === "home_branch_id" ? "Branch" : k === "full_name" ? "Name" : k === "date_of_birth" ? "Date of birth" : k.charAt(0).toUpperCase() + k.slice(1).replace(/_/g, " "));
+  const changed = Object.entries(next).filter(([k, v]) => before && String(before[k] ?? "") !== String(v ?? ""))
+    .map(([k, v]) => (k === "home_branch_id" ? "Branch changed" : `${label(k)} ${before?.[k] ? `${before[k]} → ` : ""}${v || "—"}`));
+  if (before && (before.age ?? null) !== age) changed.push(`Age ${before.age ? `${before.age} → ` : ""}${age ?? "—"}`);
+  logSoon(me, "Edited member details", { memberId: userId, memberName: full_name, detail: changed.join(" · ") || undefined });
+  return { ok: changed.length ? `Saved · ${changed.join(" · ")}` : "Saved — nothing changed" }; // the form refreshes the page in the background (re-rendering every member here made Save slow)
 }
 
 /** New entrance QR for a branch — the old printed code stops working (use if a photo of it gets shared). */

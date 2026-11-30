@@ -1,11 +1,12 @@
 import Link from "next/link";
 import { allRows, requireStaff, type Profile } from "@/lib/supabase";
-import { GENDERS, gymDate, gymDateIn, inr, planName, prettyDay, reminderText, type Holiday, type Plan } from "@/lib/gym";
+import { GENDERS, gymDate, gymDateIn, inr, owed, planName, prettyDay, reminderText, type Holiday, type Plan } from "@/lib/gym";
 import { photoUrls } from "@/lib/photo";
 import { Avatar, Empty, PageHeader, Panel, SESSION_LABEL, Stat } from "./kit";
 import { AddMemberForm, AdminModal, Desk, MemberActions, RequestRow } from "./ui";
-import { deskRef, trainersFor } from "./data";
-import { loadFollowUps, recentNotes, wonBackThisMonth } from "./follow-ups/data";
+import { deskRef, partPayFixes, trainersFor } from "./data";
+import { loadBalances, loadFollowUps, recentBalanceNotes, recentNotes, wonBackThisMonth } from "./follow-ups/data";
+import { BalanceRows } from "./follow-ups/balance";
 import { FollowUpQueue, type FollowItem } from "./follow-ups/queue";
 import { Reveal } from "./more";
 import { myTrainerIds } from "./personal-training/access";
@@ -70,7 +71,9 @@ export default async function Overview({ searchParams }: PageProps<"/admin">) {
     })(),
     loadFollowUps(view, 60),
     wonBackThisMonth(view),
+    isOwner ? partPayFixes(monthFrom, new Date().toISOString(), view) : [], // part payments, by the day received (owner only)
   ]);
+  const balancesP = Promise.all([loadBalances(view), recentBalanceNotes()]); // started with the rest; awaited below with the lists
 
   // the lists the page draws. Each row's plan history comes filtered to just the plans that decide the question (an
   // embedded filter), not the member's whole history: e.g. for "lapsed", only plans that still run today or later.
@@ -145,11 +148,15 @@ export default async function Overview({ searchParams }: PageProps<"/admin">) {
   // an overview, not the full lists: the first few of each (with a link to all) keeps the page quick to open on a phone
   // the renewal lists show 10 at a time as you scroll (<Reveal>), so every row's photo is signed up front (one request)
   const shown = { visits: visits.slice(0, 12), ending, lapsed, joiners: joiners.slice(0, 30), renewed: renewed.slice(0, 30) }; // a week of new joiners is short: show them all
+  const [balances, balanceNotes] = await balancesP;
   // photos are signed as soon as the lists are in, while the numbers and the rest finish
-  const [[ref, { members, collected }, holidays, enquiries, pt, followUps, wonBack], photos] = await Promise.all([
+  const [[ref, { members, collected: collectedAll }, holidays, enquiries, pt, followUps, wonBack, fixes], photos] = await Promise.all([
     restP,
-    photoUrls([...shown.visits.map((v) => v.profiles?.photo_path), ...shown.ending.map((e) => e.profiles?.photo_path), ...shown.lapsed.map((e) => e.profiles?.photo_path), ...queue.flatMap((r) => [r.photo_path, r.profiles?.photo_path]), ...shown.joiners.map((j) => j.profiles?.photo_path), ...shown.renewed.map((j) => j.profiles?.photo_path)]),
+    photoUrls([...shown.visits.map((v) => v.profiles?.photo_path), ...shown.ending.map((e) => e.profiles?.photo_path), ...shown.lapsed.map((e) => e.profiles?.photo_path), ...queue.flatMap((r) => [r.photo_path, r.profiles?.photo_path]), ...shown.joiners.map((j) => j.profiles?.photo_path), ...shown.renewed.map((j) => j.profiles?.photo_path), ...balances.slice(0, 10).map((x) => x.profiles?.photo_path)]),
   ]);
+  const owedTotal = balances.reduce((n, x) => n + owed(x), 0);
+  // the month's takings count what's been received (part payments, by the day they came in), not the agreed price
+  const collected = collectedAll + fixes.reduce((n, f) => n + f.delta, 0);
   const b = ref.branches.filter((x) => x.active);
   const deskBranches = b.filter((x) => !branchId || x.id === branchId); // staff: just theirs
   const liveOffers = ref.offers.filter((o) => o.starts_on <= today && o.ends_on >= today);
@@ -228,6 +235,7 @@ export default async function Overview({ searchParams }: PageProps<"/admin">) {
         {isOwner
           ? <Stat label="Collected this month" value={inr(collected)} href="/admin/payments" />
           : <Stat label="New enquiries" value={enquiries.count ?? 0} href="/admin/enquiries" tone={enquiries.count ? "red" : undefined} />}
+        <Stat label="Balance due" value={inr(owedTotal)} href="#balance" tone={balances.length ? "red" : undefined} />
         <Stat label="Won back · this month" value={wonBack} href="/admin/follow-ups?show=done" />
         <Stat label="Lapsed · not contacted" value={followUps.untouched} href="/admin/follow-ups" tone={followUps.untouched ? "red" : undefined} />
         <Stat label="PT" value={pt.count} href={pt.link ? "/admin/personal-training" : undefined} />
@@ -251,6 +259,14 @@ export default async function Overview({ searchParams }: PageProps<"/admin">) {
               );
             })}
           </ul>
+        </Panel>
+      )}
+
+      {balances.length > 0 && (
+        <Panel id="balance" title={`Balance due · ${balances.length}`} intro={`${inr(owedTotal)} still to collect from part payments — soonest due first.`} flush
+          action={<Link href="/admin/follow-ups?show=balance" className="text-sm font-bold text-redtext hover:text-chalk">Follow-ups →</Link>}>
+          <BalanceRows rows={balances.slice(0, 10)} photos={photos} notes={balanceNotes} today={today} />
+          {more(balances.length, 10, "/admin/follow-ups?show=balance", "balances")}
         </Panel>
       )}
 

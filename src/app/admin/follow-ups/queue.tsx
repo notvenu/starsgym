@@ -4,7 +4,7 @@ import { useState, useTransition } from "react";
 import { Sheet } from "@/components/sheet";
 import { toast } from "@/components/feedback";
 import { logContact } from "./actions";
-import { OUTCOMES } from "./outcomes";
+import { BALANCE_OUTCOMES, OUTCOMES } from "./outcomes";
 
 export type FollowItem = {
   memberId: string;
@@ -12,6 +12,7 @@ export type FollowItem = {
   phone: string | null;
   sub: string; // plan · when it ends / ended
   badge?: string;
+  kind?: "balance"; // a part-payment reminder: its own outcomes, saved as "Balance follow-up"
   last?: string | null; // their latest follow-up, as the desk reads it
   text: string; // the WhatsApp message
 };
@@ -48,7 +49,7 @@ export function FollowUpQueue({ items, label, className }: { items: FollowItem[]
     setVia(channel);
     setCount((n) => n + 1);
     start(async () => {
-      const r = await logContact(now.memberId, channel, outcome, note);
+      const r = await logContact(now.memberId, channel, outcome, note, now.kind);
       if (r?.error) toast(r.error, "error");
       // no router.refresh(): the action's revalidatePath already returns the fresh page — refreshing again re-ran every query twice
     });
@@ -82,7 +83,7 @@ export function FollowUpQueue({ items, label, className }: { items: FollowItem[]
             <fieldset disabled={!!via} className="flex flex-col gap-3 disabled:opacity-60">
               <legend className="label mb-2 text-xs">What did they say? (optional)</legend>
               <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-                {OUTCOMES.map((o) => <button key={o} type="button" aria-pressed={outcome === o} onClick={() => setOutcome(outcome === o ? null : o)} className={chip(outcome === o)}>{o}</button>)}
+                {((now.kind === "balance" ? BALANCE_OUTCOMES : OUTCOMES) as readonly string[]).map((o) => <button key={o} type="button" aria-pressed={outcome === o} onClick={() => setOutcome(outcome === o ? null : o)} className={chip(outcome === o)}>{o}</button>)}
               </div>
               <textarea value={note} onChange={(e) => setNote(e.target.value)} maxLength={200} rows={2} placeholder="Note (optional) — e.g. back after exams" className="field resize-none" aria-label="Note" />
             </fieldset>

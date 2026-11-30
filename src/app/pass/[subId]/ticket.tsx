@@ -1,6 +1,6 @@
 import Image from "next/image";
 import Link from "next/link";
-import { discountOf, gymDate, inr, payMethod, planName, prettyDay } from "@/lib/gym";
+import { discountOf, gymDate, inr, owed, payMethod, planName, prettyDay } from "@/lib/gym";
 import type { PassData } from "./data";
 import { LiveQr, PassActions } from "./ui";
 
@@ -41,7 +41,8 @@ export function Ticket({ pass }: { pass: PassData }) {
           {/* the receipt: what was paid, how and when */}
           {pass.paid_at && (
             <>
-              <Detail label={pass.admission_paise > 0 ? `Paid · incl. ${inr(pass.admission_paise)} admission` : "Paid"} value={`${inr(pass.amount_paise)} · ${payMethod(pass)}`} wide />
+              <Detail label={pass.admission_paise > 0 ? `Paid · incl. ${inr(pass.admission_paise)} admission` : "Paid"} value={`${inr(pass.amount_paise - owed(pass))} · ${payMethod(pass)}`} wide />
+              {owed(pass) > 0 && <Detail label={`Balance due · of ${inr(pass.amount_paise)}`} value={`${inr(owed(pass))}${pass.balance_due_on ? ` by ${prettyDay(pass.balance_due_on)}` : ""}`} wide />}
               {saved > 0 && <Detail label="You saved" value={`${inr(saved)} off the ${inr(pass.list_price_paise!)} price`} wide />}
               <Detail label="Paid on" value={new Date(pass.paid_at).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Kolkata" })} />
             </>
@@ -73,7 +74,7 @@ export function Ticket({ pass }: { pass: PassData }) {
 
       {pass.status === "active" && (
         <PassActions subId={pass.id} ref_={ref} phone={pass.profiles?.phone ?? null} name={pass.profiles?.full_name ?? ""} paid={!!pass.paid_at}
-          receipt={pass.paid_at ? `${planName(pass.plans)}${pass.ends_on ? `, valid till ${prettyDay(pass.ends_on)}` : ""}. Paid ${inr(pass.amount_paise)} (${payMethod(pass)})${saved > 0 ? `, saving ${inr(saved)}` : ""}.` : ""} />
+          receipt={pass.paid_at ? `${planName(pass.plans)}${pass.ends_on ? `, valid till ${prettyDay(pass.ends_on)}` : ""}. Paid ${inr(pass.amount_paise - owed(pass))}${owed(pass) > 0 ? ` of ${inr(pass.amount_paise)}, ${inr(owed(pass))} due` : ""} (${payMethod(pass)})${saved > 0 ? `, saving ${inr(saved)}` : ""}.` : ""} />
       )}
     </>
   );

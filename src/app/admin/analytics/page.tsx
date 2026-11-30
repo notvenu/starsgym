@@ -2,6 +2,7 @@ import Link from "next/link";
 import { requireAdmin } from "@/lib/supabase";
 import { GENDERS, gymDate, inr, planName, prettyDay, waLink, type Track } from "@/lib/gym";
 import { BarList, ColumnChart, Heatmap, type Point } from "../charts";
+import { partPayFixes, type MoneyFix } from "../data";
 import { Empty, PageHeader, Panel, REPORT_TABS, Tabs, waNumber } from "../kit";
 
 export const metadata = { title: "Analytics — Stars Gym admin" };
@@ -50,6 +51,22 @@ function series(daily: Series, from: string, to: string, range: Range): Point[] 
   return [...buckets.values()];
 }
 
+/** Part-payment corrections (partPayFixes) applied to one period's insights, so money counts when it came in. */
+function withFixes(s: Insights, fixes: MoneyFix[], branchNames: Map<string, string>): Insights {
+  const out: Insights = structuredClone(s);
+  // the row for this key, added when the period had none
+  const row = <T extends object>(rows: T[], match: (r: T) => boolean, fresh: T) => rows.find(match) ?? (rows.push(fresh), fresh);
+  for (const f of fixes) {
+    out.revenue += f.delta;
+    row(out.revenue_by_day, (d) => d.day === f.day, { day: f.day, v: 0 }).v += f.delta;
+    row(out.by_plan, (p) => p.track === f.track && p.days === f.days, { track: f.track as Track, days: f.days ?? 0, n: 0, v: 0 }).v += f.delta;
+    row(out.by_method, (m) => m.method === f.method, { method: f.method, n: 0, v: 0 }).v += f.delta;
+    const name = branchNames.get(f.branchId ?? "");
+    if (name) row(out.by_branch, (b) => b.name === name, { name, revenue: 0, checkins: 0 }).revenue += f.delta;
+  }
+  return out;
+}
+
 /** A headline number with its change against the period before. */
 function Kpi({ label, value, now, before, hint }: { label: string; value: string; now?: number; before?: number; hint?: string }) {
   const delta = now === undefined || before === undefined ? null : before === 0 ? (now > 0 ? 100 : 0) : Math.round(((now - before) / before) * 100);
@@ -74,10 +91,15 @@ export default async function AnalyticsPage({ searchParams }: PageProps<"/admin/
   const to = gymDate();
   const from = shift(to, -(days - 1));
 
-  const [cur, prev, branch] = await Promise.all([
+  // gym days [a, b] as ISO timestamps, b inclusive
+  const span = (a: string, b: string) => partPayFixes(`${a}T00:00:00+05:30`, `${shift(b, 1)}T00:00:00+05:30`, view);
+  const [cur, prev, branch, names, fixCur, fixPrev] = await Promise.all([
     supabase.rpc("admin_insights", { p_from: from, p_to: to, p_branch: view }),
     supabase.rpc("admin_insights", { p_from: shift(from, -days), p_to: shift(from, -1), p_branch: view }),
     view ? supabase.from("branches").select("name").eq("id", view).maybeSingle() : null,
+    supabase.from("branches").select("id,name"),
+    span(from, to),
+    span(shift(from, -days), shift(from, -1)),
   ]);
   if (cur.error) {
     return (
@@ -87,8 +109,9 @@ export default async function AnalyticsPage({ searchParams }: PageProps<"/admin/
       </>
     );
   }
-  const s = cur.data as Insights;
-  const p = (prev.data ?? undefined) as Insights | undefined;
+  const branchNames = new Map(((names.data ?? []) as { id: string; name: string }[]).map((b) => [b.id, b.name]));
+  const s = withFixes(cur.data as Insights, fixCur, branchNames);
+  const p = prev.data ? withFixes(prev.data as Insights, fixPrev, branchNames) : undefined;
   const where = branch?.data?.name ?? "Both branches";
   const rate = (x?: Insights) => (x && x.ended ? Math.round((x.renewed / x.ended) * 100) : undefined);
   const per = range === "12m" ? "month" : range === "90d" ? "week" : "day";

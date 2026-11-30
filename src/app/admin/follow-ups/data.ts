@@ -2,7 +2,7 @@ import "server-only";
 import { cache } from "react";
 import { unstable_cache } from "next/cache";
 import { adminDb, allRows } from "@/lib/supabase";
-import { gymDate, gymDateIn, type Plan } from "@/lib/gym";
+import { gymDate, gymDateIn, owed, type Plan } from "@/lib/gym";
 import { CLOSED } from "./outcomes";
 
 type Past = { status: string; ends_on: string | null };
@@ -11,8 +11,8 @@ export type Lapsed = { id: string; user_id: string; ends_on: string; plans: Plan
 export type Note = { member_id: string; at: string; actor_name: string | null; detail: string | null };
 
 /** Every follow-up note since `since`, newest first, as member → latest note. One query, no long id lists in the URL. */
-async function latestNotes(since: string) {
-  const { data } = await allRows<Note>(() => adminDb().from("staff_log").select("member_id,at,actor_name,detail").eq("action", "Follow-up").gte("at", `${since}T00:00:00+05:30`).order("at", { ascending: false }));
+async function latestNotes(since: string, action = "Follow-up") {
+  const { data } = await allRows<Note>(() => adminDb().from("staff_log").select("member_id,at,actor_name,detail").eq("action", action).gte("at", `${since}T00:00:00+05:30`).order("at", { ascending: false }));
   const last = new Map<string, Note>();
   for (const n of data) if (n.member_id && !last.has(n.member_id)) last.set(n.member_id, n);
   return last;
@@ -114,6 +114,8 @@ export async function wonBackThisMonth(view: string | null) {
 
 /** Each member's latest follow-up in the last 90 days — one read per request, shared by every list (each checks the date). */
 export const recentNotes = cache(() => latestNotes(gymDateIn(-90)));
+/** The same, for part-payment reminders ("Balance follow-up"), so they don't mark a lapsed member as contacted. */
+export const recentBalanceNotes = cache(() => latestNotes(gymDateIn(-90), "Balance follow-up"));
 
 export type Referral = { id: number; at: string; inviterId: string; inviter: string; friendId: string; friend: string; joined: boolean; rewarded: boolean };
 
@@ -133,3 +135,25 @@ export async function loadReferrals(): Promise<Referral[]> {
     joined: joined.has(r.member_id), rewarded: !!r.detail?.includes("reward given"),
   }));
 }
+
+export type Balance = { id: string; user_id: string; amount_paise: number; paid_paise: number; paid_at: string | null; balance_due_on: string | null; plans: Plan; profiles: Person | null };
+
+/**
+ * Part-paid plans with money still owed (paid_paise set), soonest due date first, no date last. [] until the
+ * part_payment.sql columns exist, so the pages still open before it's run.
+ * ponytail: up to 500 open balances; page it if a gym ever owes more than that.
+ */
+export const loadBalances = cache(async (view: string | null): Promise<Balance[]> => {
+  let q = adminDb()
+    .from("subscriptions")
+    .select("id,user_id,amount_paise,paid_paise,paid_at,balance_due_on,plans(*),profiles!subscriptions_user_id_fkey(full_name,phone,photo_path)")
+    .eq("status", "active")
+    .not("paid_paise", "is", null)
+    .limit(500);
+  if (view) q = q.eq("branch_id", view);
+  const { data, error } = await q;
+  if (error) return [];
+  return ((data ?? []) as unknown as Balance[])
+    .filter((b) => owed(b) > 0 && b.profiles)
+    .sort((a, b) => (a.balance_due_on ?? "9999").localeCompare(b.balance_due_on ?? "9999"));
+});

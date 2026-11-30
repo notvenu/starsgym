@@ -2,6 +2,8 @@
 
 import { useEffect, useRef } from "react";
 
+let undo: { mark: string; timer: ReturnType<typeof setTimeout> } | null = null;
+
 /** The pop-up itself, opened by `open`. Escape, ✕ and tapping outside all call onClose. */
 export function Sheet({ title, open, onClose, children }: { title: string; open: boolean; onClose: () => void; children: React.ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -12,9 +14,18 @@ export function Sheet({ title, open, onClose, children }: { title: string; open:
   // phone back closes the sheet instead of leaving the page: open = one history entry, popped by back or by closing
   useEffect(() => {
     if (!open) return;
-    const mark = `sheet-${Date.now()}`;
+    // a Strict Mode remount (dev) runs this effect, its cleanup and this effect again in one go: the cleanup's history.back() is
+    // deferred a tick so the remount can keep the entry already pushed — an immediate back() fired popstate and shut the sheet
+    let mark: string;
+    if (undo) {
+      clearTimeout(undo.timer);
+      mark = undo.mark;
+      undo = null;
+    } else {
+      mark = `sheet-${Date.now()}`;
+      window.history.pushState({ ...window.history.state, sheet: mark }, "");
+    }
     let popped = false;
-    window.history.pushState({ ...window.history.state, sheet: mark }, "");
     const onPop = () => {
       popped = true;
       ref.current?.close();
@@ -22,7 +33,9 @@ export function Sheet({ title, open, onClose, children }: { title: string; open:
     window.addEventListener("popstate", onPop);
     return () => {
       window.removeEventListener("popstate", onPop);
-      if (!popped && window.history.state?.sheet === mark) window.history.back(); // closed with ✕ / outside tap: drop our entry
+      if (popped) return;
+      // closed with ✕ / outside tap: drop our entry
+      undo = { mark, timer: setTimeout(() => { undo = null; if (window.history.state?.sheet === mark) window.history.back(); }, 0) };
     };
   }, [open]);
   return (

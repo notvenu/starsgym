@@ -1,18 +1,19 @@
 import Link from "next/link";
 import { requireStaff } from "@/lib/supabase";
-import { gymDateIn, planName, prettyDay, reminderText } from "@/lib/gym";
+import { gymDateIn, inr, owed, planName, prettyDay, reminderText } from "@/lib/gym";
 import { REFERRAL_DAYS, REFERRALS_ON } from "@/lib/referral";
 import { photoUrls } from "@/lib/photo";
 import { Avatar, Empty, PageHeader, Panel, Stat } from "../kit";
 import { RewardButton } from "./ui";
 import { FollowUpQueue, type FollowItem } from "./queue";
 import { CLOSED } from "./outcomes";
-import { loadFollowUps, loadMissing, loadReferrals, MISSING_DAYS, recentNotes, wonBackThisMonth, type Note } from "./data";
+import { BalanceRows, balanceItem } from "./balance";
+import { loadBalances, loadFollowUps, loadMissing, loadReferrals, MISSING_DAYS, recentBalanceNotes, recentNotes, wonBackThisMonth, type Note } from "./data";
 
 export const metadata = { title: "Follow-ups — Stars Gym admin" };
 
 const WINDOWS = [30, 60, 90] as const;
-const TABS = ["", "done", "missing", "referrals"] as const;
+const TABS = ["", "done", "missing", "balance", "referrals"] as const;
 type Tab = (typeof TABS)[number];
 const SHOW = 100; // rows per list; search narrows it
 
@@ -27,12 +28,14 @@ export default async function FollowUps({ searchParams }: PageProps<"/admin/foll
   const tab: Tab = TABS.find((t) => t && t === sp.show && (t !== "referrals" || REFERRALS_ON)) ?? "";
   const q = typeof sp.q === "string" ? sp.q.trim().slice(0, 40) : "";
   const { view } = await requireStaff();
-  const [{ today, latest, todo, closed, untouched }, missing, referrals, notes, wonBack] = await Promise.all([
+  const [{ today, latest, todo, closed, untouched }, missing, referrals, notes, balanceNotes, wonBack, balances] = await Promise.all([
     loadFollowUps(view, days),
     tab === "missing" ? loadMissing(view) : null,
     REFERRALS_ON && tab === "referrals" ? loadReferrals() : [],
     recentNotes(),
+    recentBalanceNotes(),
     wonBackThisMonth(view),
+    loadBalances(view),
   ]);
   const weekAgo = gymDateIn(-7);
   const contactedWeek = [...notes.values()].filter((n) => n.at.slice(0, 10) >= weekAgo).length;
@@ -47,7 +50,8 @@ export default async function FollowUps({ searchParams }: PageProps<"/admin/foll
   const missingList = (missing?.rows ?? []).filter((m) => match(m.profiles));
   const lapsedShown = lapsedList.slice(0, SHOW);
   const missingShown = missingList.slice(0, SHOW);
-  const photos = await photoUrls(tab === "missing" ? missingShown.map((m) => m.profiles?.photo_path) : tab === "referrals" ? [] : lapsedShown.map((e) => e.profiles?.photo_path));
+  const balanceList = balances.filter((x) => match(x.profiles));
+  const photos = await photoUrls(tab === "balance" ? balanceList.slice(0, SHOW).map((x) => x.profiles?.photo_path) : tab === "missing" ? missingShown.map((m) => m.profiles?.photo_path) : tab === "referrals" ? [] : lapsedShown.map((e) => e.profiles?.photo_path));
 
   const href = (p: { days?: number; show?: Tab; q?: string }) => {
     const u = new URLSearchParams();
@@ -99,7 +103,8 @@ export default async function FollowUps({ searchParams }: PageProps<"/admin/foll
     <>
       <PageHeader title="Follow-ups" intro="Who to reach out to. Tap Follow up: add a note, then WhatsApp or call." />
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+        <Stat label="Balance due" value={inr(balances.reduce((n, x) => n + owed(x), 0))} href={href({ show: "balance" })} tone={balances.length ? "red" : undefined} />
         <Stat label="To contact" value={todo.length} href={href({ show: "" })} tone={todo.length ? "red" : undefined} />
         <Stat label="Never contacted" value={untouched} href={href({ show: "" })} />
         <Stat label="Contacted · 7 days" value={contactedWeek} />
@@ -111,6 +116,7 @@ export default async function FollowUps({ searchParams }: PageProps<"/admin/foll
           <Link href={href({ show: "" })} aria-current={tab === "" ? "page" : undefined} className={chip(tab === "")}>To contact · {todo.length}</Link>
           <Link href={href({ show: "done" })} aria-current={tab === "done" ? "page" : undefined} className={chip(tab === "done")}>Done · {closed.length}</Link>
           <Link href={href({ show: "missing" })} aria-current={tab === "missing" ? "page" : undefined} className={chip(tab === "missing")}>Missing{missing?.tracked ? ` · ${missing.rows.length}` : ""}</Link>
+          <Link href={href({ show: "balance" })} aria-current={tab === "balance" ? "page" : undefined} className={chip(tab === "balance")}>Balance due · {balances.length}</Link>
           {REFERRALS_ON && <Link href={href({ show: "referrals" })} aria-current={tab === "referrals" ? "page" : undefined} className={chip(tab === "referrals")}>Referrals</Link>}
         </nav>
         {(tab === "" || tab === "done") && (
@@ -130,7 +136,13 @@ export default async function FollowUps({ searchParams }: PageProps<"/admin/foll
         </form>
       )}
 
-      {tab === "missing" ? (
+      {tab === "balance" ? (
+        <Panel title="Balance due" intro="Part payments still owing — soonest due first. Follow up, then Collect when they pay." flush
+          action={oneByOne(balanceList.map((x) => balanceItem(x, balanceNotes.get(x.user_id), today)))}>
+          {balanceList.length ? <BalanceRows rows={balanceList.slice(0, SHOW)} photos={photos} notes={balanceNotes} today={today} /> : <Empty>{q ? "No one matches that search." : "Nobody owes a balance."}</Empty>}
+          {more(balanceList.length)}
+        </Panel>
+      ) : tab === "missing" ? (
         <Panel title="Missing" intro={`Paying, but no visit in ${MISSING_DAYS}+ days — longest away first.`} flush
           action={oneByOne(missingList.filter((m) => !m.note).map(missingItem))}>
           {missing && !missing.tracked && (

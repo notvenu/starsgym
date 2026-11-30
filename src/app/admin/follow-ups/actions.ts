@@ -5,7 +5,7 @@ import { adminDb, requireStaff, UUID } from "@/lib/supabase";
 import { gymDate } from "@/lib/gym";
 import { REFERRAL_DAYS } from "@/lib/referral";
 import { logAction } from "@/lib/log";
-import { OUTCOMES } from "./outcomes";
+import { BALANCE_OUTCOMES, OUTCOMES } from "./outcomes";
 
 export type Result = { error?: string; ok?: string } | undefined;
 
@@ -13,13 +13,13 @@ export type Result = { error?: string; ok?: string } | undefined;
  * The follow-up popup: the desk messaged or called a member, with an optional outcome and note typed before tapping.
  * Saved as a "Follow-up" (detail: "<outcome> · <WhatsApp|Call> · <note>"), so the lists move them to "contacted".
  */
-export async function logContact(memberId: string, channel: "whatsapp" | "call", outcome: string | null, note: string): Promise<Result> {
+export async function logContact(memberId: string, channel: "whatsapp" | "call", outcome: string | null, note: string, kind?: "balance"): Promise<Result> {
   const { profile, view } = await requireStaff();
   if (!UUID.test(memberId)) return { error: "Reload and try again." };
-  if (outcome && !(OUTCOMES as readonly string[]).includes(outcome)) return { error: "Pick what they said." };
+  if (outcome && !((kind === "balance" ? BALANCE_OUTCOMES : OUTCOMES) as readonly string[]).includes(outcome)) return { error: "Pick what they said." };
   const how = channel === "call" ? "Called" : "WhatsApp";
   const detail = [outcome, how, note.trim().slice(0, 200) || null].filter(Boolean).join(" · ");
-  await logAction(profile, "Follow-up", { memberId, branchId: view, detail });
+  await logAction(profile, kind === "balance" ? "Balance follow-up" : "Follow-up", { memberId, branchId: view, detail });
   revalidateTag("followups", { expire: 0 }); // the nav badge
   revalidatePath("/admin", "layout"); // the open page, the other desk pages and the nav badge — one pass, returned with this action
   return { ok: "Saved." };

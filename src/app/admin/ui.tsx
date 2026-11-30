@@ -13,7 +13,7 @@ import type { Profile } from "@/lib/supabase";
 import type { Trainer } from "./data";
 import { waNumber } from "./kit";
 import { ageOf, GENDERS, LOGIN_EMAIL_DOMAIN, offerLabel, OFFER_LENGTHS, bestOffer, CUSTOM_DAYS, CUSTOM_MONTHS, customPrice, DAY_NAMES, DEFAULT_MARKUP, discounted, DURATIONS, isStandard, gymDate, gymDateIn, hhmm, inr, planEnd, planName, prettyDay, reminderText, trainerFee, TRACKS, type Branch, type Holiday, type Offer, type Plan, type Track, waLink } from "@/lib/gym";
-import { addHoliday, addMember, adminChangePhoto, adminSaveMember, assignTrainer, decideDiscount, resetPassword, cancelPlan, cancelSub, decideRequest, switchBranch, deleteHoliday, deleteMember, markPaid, renewMember, replaceDoorKey, editPlan, editablePlans, setOrderPrice, saveAdmission, saveMarkup, saveBranch, saveOffer, savePrices, setOfferActive, type Created, type EditableSub, type Result } from "./actions";
+import { addHoliday, addMember, collectBalance, adminChangePhoto, adminSaveMember, assignTrainer, decideDiscount, resetPassword, cancelPlan, cancelSub, decideRequest, switchBranch, deleteHoliday, deleteMember, markPaid, renewMember, replaceDoorKey, editPlan, editablePlans, setOrderPrice, saveAdmission, saveMarkup, saveBranch, saveOffer, savePrices, setOfferActive, type Created, type EditableSub, type Result } from "./actions";
 
 const Status = ResultToast; // results show as toasts
 
@@ -355,6 +355,8 @@ function PlanSteps({ plans, offers, trainers, markup = DEFAULT_MARKUP, admission
   };
   const [startVal, setStartVal] = useState(startOn ?? ""); // "" = today
   const [payment, setPayment] = useState("cash");
+  const [partOn, setPartOn] = useState(false); // part payment: some now, the balance later
+  const [partText, setPartText] = useState("");
   const [withPt, setWithPt] = useState(false); // membership + personal training add-on
   const [ptDays, setPtDays] = useState(pre?.duration_days ?? 30);
   const [trainerId, setTrainerId] = useState("");
@@ -368,6 +370,8 @@ function PlanSteps({ plans, offers, trainers, markup = DEFAULT_MARKUP, admission
   const ptPlan = kind === "pt" || (kind === "membership" && withPt) ? ptPlans.find((p) => p.duration_days === ptDays) : undefined;
   const fee = trainers.find(([id]) => id === trainerId)?.[2];
   const selling = !!plan || !!ptPlan;
+  // only the fees on screen: NegotiatedPrice / PtFee unmount with their rows, so their totals go stale when hidden
+  const toCollect = (plan ? gymTotal : 0) + (ptPlan && (kind === "pt" || !!plan) ? ptTotal : 0);
   const endDays = plan?.duration_days ?? ptPlan?.duration_days ?? 0; // the end date is the membership's (or PT alone)
   // a QR covers one plan: with PT, the money is taken at the desk (a QR picked earlier reads as cash)
   const pay = plan && ptPlan && payment === "qr" ? "cash" : payment;
@@ -499,6 +503,35 @@ function PlanSteps({ plans, offers, trainers, markup = DEFAULT_MARKUP, admission
               </span>
               <span className="text-xs text-ash">The rest is recorded as UPI.</span>
             </label>
+          )}
+          {(pay === "cash" || pay === "upi_paid") && (
+            <div className="flex flex-col gap-3">
+              <label className="flex min-h-11 cursor-pointer items-center gap-3 font-semibold">
+                <input type="checkbox" checked={partOn} onChange={(e) => setPartOn(e.target.checked)} className="size-5 accent-red" />
+                Part payment — balance later
+              </label>
+              {partOn && (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1.5">
+                    <span className="label">Received now</span>
+                    <span className="flex items-center rounded border border-line bg-ink focus-within:border-red">
+                      <span className="pl-3 text-ash">₹</span>
+                      <input name="part_paid" type="number" inputMode="decimal" min="1" step="any" required value={partText} onChange={(e) => setPartText(e.target.value)} className="min-h-11 w-full min-w-0 bg-transparent px-2 font-bold text-chalk outline-none" />
+                    </span>
+                    <span className="text-xs text-ash">
+                      {(() => {
+                        const left = toCollect - Math.round(Number(partText) * 100);
+                        return toCollect > 0 && Number(partText) > 0 ? (left > 0 ? `Balance ${inr(left)} stays due.` : "Must be less than the total.") : "The plan starts now; the rest is collected later.";
+                      })()}
+                    </span>
+                  </label>
+                  <label className="flex flex-col gap-1.5">
+                    <span className="label">Balance due by (optional)</span>
+                    <input type="date" name="balance_due_on" min={gymDate()} max={gymDateIn(365)} className="field" />
+                  </label>
+                </div>
+              )}
+            </div>
           )}
           {/* optional: the paper receipt for cash, the UPI screenshot otherwise — kept with the payment. A QR (or an owner
               approval) is paid later */}
@@ -787,7 +820,7 @@ export function DeletePlanButton({ sub, unpaid, onDeleted }: {
 }
 
 /** The "Edit plan" sheet from a member's actions: each running or booked plan, loaded when it opens. */
-function EditPlansSheet({ member, onClose }: { member: Profile; onClose: () => void }) {
+function EditPlansSheet({ member, onClose, onSaved }: { member: Profile; onClose: () => void; onSaved: () => void }) {
   const [subs, setSubs] = useState<EditableSub[] | null>(null);
   const load = () => void editablePlans(member.id).then(setSubs);
   useEffect(load, [member.id]);
@@ -798,12 +831,12 @@ function EditPlansSheet({ member, onClose }: { member: Profile; onClose: () => v
         : (
           <div className="flex flex-col divide-y divide-line">
             {subs.map((s) => (
-              <div key={`${s.id}-${s.plans.id}-${s.starts_on}-${s.ends_on}-${s.amount_paise}-${s.trainer_id}`} className="flex flex-col gap-3 py-4 first:pt-0">
+              <div key={`${s.id}-${s.plans.id}-${s.starts_on}-${s.ends_on}-${s.amount_paise}-${s.paid_paise}-${s.balance_due_on}-${s.trainer_id}`} className="flex flex-col gap-3 py-4 first:pt-0">
                 <div className="flex items-start justify-between gap-3">
                   <p><span className="font-bold">{planName(s.plans)}</span> <span className="text-sm text-ash">· {prettyDay(s.starts_on)} – {prettyDay(s.ends_on)} · {inr(s.amount_paise)}</span></p>
                   <DeletePlanButton sub={s} onDeleted={load} />
                 </div>
-                <EditPlanForm sub={s} inline onSaved={load} />
+                <EditPlanForm sub={s} inline onSaved={onSaved} />
               </div>
             ))}
           </div>
@@ -812,19 +845,58 @@ function EditPlansSheet({ member, onClose }: { member: Profile; onClose: () => v
   );
 }
 
+/** Take the balance on a part-paid plan: the amount (all of it by default) and, if some stays due, a new due date. */
+export function CollectBalance({ id, due, className = "btn-red min-h-9 shrink-0 px-3 text-xs" }: { id: string; due: number; className?: string }) {
+  const refresh = useRefreshAfterSave();
+  const [open, setOpen] = useState(false);
+  const [method, setMethod] = useState<"cash" | "upi_qr">("cash");
+  const [state, action, pending] = useActionState(async (prev: Result, form: FormData) => {
+    const r = await collectBalance(prev, form);
+    if (r?.ok) {
+      refresh();
+      setOpen(false);
+    }
+    return r;
+  }, undefined);
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)} className={className}>Collect</button>
+      <Sheet title={`Collect balance · ${inr(due)}`} open={open} onClose={() => setOpen(false)}>
+        <form key={due} noValidate onSubmit={keepFields(action)} className="flex flex-col gap-3">
+          <input type="hidden" name="id" value={id} />
+          <Field label="Amount received (₹)" name="amount" type="number" min="1" step="any" inputMode="decimal" defaultValue={due / 100} required />
+          <input type="hidden" name="method" value={method} />
+          <Segmented label="Paid by" options={[["cash", "Cash"], ["upi_qr", "UPI"]]} value={method} onChange={(v) => setMethod(v as "cash" | "upi_qr")} />
+          <label className="flex flex-col gap-1.5">
+            <span className="label">If some stays due — new due date</span>
+            <input type="date" name="balance_due_on" min={gymDate()} max={gymDateIn(365)} className="field" />
+          </label>
+          <div className="flex items-center gap-3">
+            <button disabled={pending} className="btn-red min-h-11 px-5 text-sm">{pending ? "Saving…" : "Save payment"}</button>
+            <ResultToast state={state} />
+          </div>
+        </form>
+      </Sheet>
+    </>
+  );
+}
+
 /** Fix a paid plan — plan (track / length), start date, price, PT trainer. The end date follows. `inline`: the form
  *  without its "Edit plan" toggle (inside the sheet above). */
 export function EditPlanForm({ sub, inline, onSaved }: { sub: Omit<EditableSub, "ends_on"> & { ends_on?: string | null }; inline?: boolean; onSaved?: () => void }) {
   const { plans, trainers } = useContext(DeskContext);
   const refresh = useRefreshAfterSave();
+  const box = useRef<HTMLDetailsElement>(null);
   const [state, action, pending] = useActionState(async (prev: Result, form: FormData) => {
     const r = await editPlan(prev, form);
     if (r?.ok) {
       void openWa(r.wa);
+      toastResult(r); // the form closes, so the confirmation (with what changed) can't live inside it
       refresh();
+      box.current?.removeAttribute("open"); // the collapsed "Edit plan" row
       onSaved?.();
     }
-    return r;
+    return r?.ok ? undefined : r;
   }, undefined);
   const isPt = sub.plans.track === "personal_training";
   // same kind only (membership ↔ membership, PT ↔ PT); the current plan stays listed even if it's switched off
@@ -849,6 +921,11 @@ export function EditPlanForm({ sub, inline, onSaved }: { sub: Omit<EditableSub, 
         </label>
         <EndDate start={start} days={days} initial={sub.ends_on} />
         <Field label="Price paid (₹)" name="price" type="number" min="0" step="1" inputMode="numeric" defaultValue={sub.amount_paise / 100} required />
+        <Field label="Received so far (₹)" name="received" type="number" min="0" step="any" inputMode="decimal" defaultValue={sub.paid_paise != null ? sub.paid_paise / 100 : ""} placeholder="Blank = paid in full" />
+        <label className="flex flex-col gap-1.5">
+          <span className="label">Balance due by</span>
+          <input type="date" name="balance_due_on" defaultValue={sub.balance_due_on ?? ""} className="field" />
+        </label>
         {isPt && trainers.length > 0 && (
           <label className="flex flex-col gap-1.5">
             <span className="label">Trainer</span>
@@ -866,7 +943,7 @@ export function EditPlanForm({ sub, inline, onSaved }: { sub: Omit<EditableSub, 
   );
   if (inline) return form;
   return (
-    <details className="basis-full">
+    <details ref={box} className="basis-full">
       <summary className="btn-ghost inline-flex min-h-10 cursor-pointer list-none items-center px-4 text-sm [&::-webkit-details-marker]:hidden">Edit plan · dates · price</summary>
       <div className="mt-2">{form}</div>
     </details>
@@ -874,12 +951,14 @@ export function EditPlanForm({ sub, inline, onSaved }: { sub: Omit<EditableSub, 
 }
 
 /** Member page: edit details and home branch. */
-export function MemberEditForm({ member, branches }: { member: Profile; branches: Branch[] }) {
-  const refresh = useRefreshAfterSave();
+export function MemberEditForm({ member, branches, onSaved }: { member: Profile; branches: Branch[]; onSaved?: () => void }) {
   const [state, action, pending] = useActionState(async (prev: Result, form: FormData) => {
     const r = await adminSaveMember(prev, form);
-    if (r?.ok) refresh(); // "Saved" shows at once; the page updates behind it
-    return r;
+    if (r?.ok) {
+      toastResult(r); // the sheet closes, so the confirmation (with what changed) can't live inside it
+      onSaved?.(); // MemberTools closes the sheet and refreshes the page (this form unmounts before a refresh here would run)
+    }
+    return r?.ok ? undefined : r;
   }, undefined);
   return (
     <form noValidate onSubmit={keepFields(action)} className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -964,6 +1043,7 @@ export function MemberTools({ member, passId, cancelSubId, editExtra, className 
   const router = useRouter();
   const [editing, setEditing] = useState(false);
   const [editingPlan, setEditingPlan] = useState(false);
+  const refresh = useRefreshAfterSave(); // here, not in the forms: they unmount when their sheet closes on save
   const [pending, start] = useTransition();
   const remove = async () => {
     const ok = await confirmDialog({
@@ -999,11 +1079,11 @@ export function MemberTools({ member, passId, cancelSubId, editExtra, className 
         </button>
       )}
       {owner && member.role === "member" && <button type="button" disabled={pending} onClick={remove} aria-label="Delete member" className={`${ICON_CHIP} text-redtext`}>{chipLabel("M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6", "Delete")}</button>}
-      {editingPlan && <EditPlansSheet member={member} onClose={() => setEditingPlan(false)} />}
+      {editingPlan && <EditPlansSheet member={member} onClose={() => setEditingPlan(false)} onSaved={() => { setEditingPlan(false); refresh(); }} />}
       {editing && (
         <Sheet title={member.full_name || "Edit member"} open onClose={() => setEditing(false)}>
           <div className="flex flex-col gap-6">
-            <MemberEditForm member={member} branches={branches} />
+            <MemberEditForm member={member} branches={branches} onSaved={() => { setEditing(false); refresh(); }} />
             {editExtra && <div className="border-t border-line pt-5">{editExtra}</div>}
           </div>
         </Sheet>

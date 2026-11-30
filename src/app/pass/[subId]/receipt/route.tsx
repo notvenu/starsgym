@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ImageResponse } from "next/og";
 import { currentUserId, db } from "@/lib/supabase";
-import { discountOf, inr, payMethod, planName, prettyDay } from "@/lib/gym";
+import { discountOf, inr, owed, payMethod, planName, prettyDay } from "@/lib/gym";
 import { getPass } from "../data";
 
 const anton = readFile(join(process.cwd(), "node_modules/@fontsource/anton/files/anton-latin-400-normal.woff"));
@@ -45,7 +45,7 @@ export async function GET(_: Request, { params }: RouteContext<"/pass/[subId]/re
               <span style={{ ...muted, fontSize: 22 }}>The Fitness Arena{pass.branches?.name ? ` · ${pass.branches.name}` : ""}</span>
             </div>
           </div>
-          <span style={{ display: "flex", fontSize: 26, letterSpacing: 4, padding: "10px 24px", borderRadius: 40, background: "#e3141c", color: "#fff" }}>PAID</span>
+          <span style={{ display: "flex", fontSize: 26, letterSpacing: 4, padding: "10px 24px", borderRadius: 40, background: "#e3141c", color: "#fff" }}>{owed(pass) > 0 ? "PART PAID" : "PAID"}</span>
         </div>
 
         <div style={{ display: "flex", marginTop: 72, fontFamily: "Anton", fontSize: 96, lineHeight: 1, textTransform: "uppercase" }}>Receipt</div>
@@ -70,8 +70,9 @@ export async function GET(_: Request, { params }: RouteContext<"/pass/[subId]/re
           ))}
           <div style={{ ...row, marginTop: 16, paddingTop: 28, borderTop: "3px solid #0a0a0a" }}>
             <span style={{ fontFamily: "Anton", fontSize: 48, textTransform: "uppercase" }}>Total paid</span>
-            <span style={{ fontSize: 60 }}>{inr(pass.amount_paise)}</span>{/* Geist: Anton has no ₹ */}
+            <span style={{ fontSize: 60 }}>{inr(pass.amount_paise - owed(pass))}</span>{/* Geist: Anton has no ₹ */}
           </div>
+          {owed(pass) > 0 && <div style={{ ...row, color: "#b8111a" }}><span>Balance due{pass.balance_due_on ? ` by ${prettyDay(pass.balance_due_on)}` : ""}</span><span>{inr(owed(pass))}</span></div>}
           <div style={row}><span style={muted}>Paid by</span><span style={{ fontWeight: 700 }}>{payMethod(pass)}</span></div>
         </div>
 
