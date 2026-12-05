@@ -321,15 +321,15 @@ function RenewForm({ userId, branchId, lastPlanId, currentEnd, admissionPaise, o
     <form noValidate onSubmit={keepFields(action)} className="flex flex-col gap-8">
       <input type="hidden" name="user_id" value={userId} />
       <input type="hidden" name="branch_id" value={branchId ?? ""} />
-      <PlanSteps plans={plans} offers={offers} trainers={trainers} markup={markup} admissionPaise={admissionPaise} kinds={[...KINDS.filter(([k]) => k === "membership" || k === "day_pass"), PT_ONLY]} first={1} verb="Renew" pending={pending} state={state} start={plans.find((p) => p.id === lastPlanId)} startOn={startOn} />
+      <PlanSteps plans={plans} offers={offers} trainers={trainers} markup={markup} admissionPaise={admissionPaise} kinds={[...KINDS.filter(([k]) => k === "membership" || k === "day_pass"), PT_ONLY]} first={1} verb="Renew" pending={pending} state={state} start={plans.find((p) => p.id === lastPlanId)} startOn={startOn} extendsFrom={currentEnd && currentEnd >= today ? currentEnd : null} />
     </form>
   );
 }
 
 /** Pass → payment → submit. admissionPaise null = they've had a membership, so no admission field. `start` pre-picks
  *  the track and length (their last plan). */
-function PlanSteps({ plans, offers, trainers, markup = DEFAULT_MARKUP, admissionPaise, kinds, first, verb, pending, state, start, startOn }: {
-  plans: Plan[]; offers: Offer[]; trainers: Trainer[]; markup?: number; admissionPaise: number | null; kinds: typeof KINDS; first: number; verb: string; pending: boolean; state: Result; start?: Plan; startOn?: string;
+function PlanSteps({ plans, offers, trainers, markup = DEFAULT_MARKUP, admissionPaise, kinds, first, verb, pending, state, start, startOn, extendsFrom }: {
+  plans: Plan[]; offers: Offer[]; trainers: Trainer[]; markup?: number; admissionPaise: number | null; kinds: typeof KINDS; first: number; verb: string; pending: boolean; state: Result; start?: Plan; startOn?: string; extendsFrom?: string | null;
 }) {
   const pre = start && GYM_TRACKS.includes(start.track) ? start : undefined;
   const [kind, setKind] = useState<Kind>("membership");
@@ -353,6 +353,7 @@ function PlanSteps({ plans, offers, trainers, markup = DEFAULT_MARKUP, admission
     const price = customPrice(plans, track, customDays, markup);
     return price === null ? undefined : { id: row?.id ?? "", track, duration_days: customDays, price_paise: price, active: true };
   };
+  const confirmed = useRef(false); // the "extend" confirmation was accepted: let this submit through
   const [startVal, setStartVal] = useState(startOn ?? ""); // "" = today
   const [payment, setPayment] = useState("cash");
   const [partOn, setPartOn] = useState(false); // part payment: some now, the balance later
@@ -542,7 +543,17 @@ function PlanSteps({ plans, offers, trainers, markup = DEFAULT_MARKUP, admission
       )}
 
       <div className="flex flex-wrap items-center gap-4">
-        <button disabled={pending || (kind !== "none" && !selling)} className="btn-red min-h-14 px-8 text-base max-sm:w-full">
+        <button disabled={pending || (kind !== "none" && !selling)} className="btn-red min-h-14 px-8 text-base max-sm:w-full"
+          onClick={async (e) => {
+            // a membership sold on top of a running one lengthens it: say to when, before any money is recorded
+            if (!extendsFrom || !plan || plan.duration_days <= 1 || confirmed.current) return confirmed.current = false;
+            e.preventDefault();
+            const form = e.currentTarget.form;
+            const ends = planEnd(startVal || gymDate(), plan.duration_days);
+            if (!(await confirmDialog({ title: "Extend this membership?", body: `They already have an active membership, ending ${prettyDay(extendsFrom)}. This ${planName(plan)} will extend it till ${prettyDay(ends)}.`, confirm: "Extend membership" }))) return;
+            confirmed.current = true;
+            form?.requestSubmit();
+          }}>
           {pending ? "Saving…" : !selling ? "Create account" : pay === "qr" ? `${verb} & show QR` : `${verb} & issue pass`}
         </button>
         <Status state={state} />
@@ -797,15 +808,15 @@ export function MemberPhotoForm({ id, url }: { id: string; url: string | null })
   );
 }
 
-/** Delete a plan (staff and owner): a paid one is cancelled — it stops and leaves every list, the payment record stays in
- *  their history as cancelled; an unpaid order is dropped. Confirmed first, with 10 s to undo. */
+/** Delete a plan (staff and owner): paid or unpaid, the row is removed from the database (the staff log keeps a line).
+ *  Confirmed first, with 10 s to undo. */
 export function DeletePlanButton({ sub, unpaid, onDeleted }: {
   sub: { id: string; plans: Plan; starts_on: string | null; ends_on: string | null; amount_paise: number }; unpaid?: boolean; onDeleted?: () => void;
 }) {
   const router = useRouter();
   const remove = async () => {
     const when = sub.starts_on && sub.ends_on ? `${prettyDay(sub.starts_on)} – ${prettyDay(sub.ends_on)} · ` : "";
-    const ok = await confirmDialog({ title: `Delete ${planName(sub.plans)}?`, body: `${when}${inr(sub.amount_paise)}. ${unpaid ? "The unpaid order is dropped." : "The plan stops; the payment record stays in their history as cancelled."} You'll have 10 seconds to undo.`, confirm: "Delete plan", danger: true });
+    const ok = await confirmDialog({ title: `Delete ${planName(sub.plans)}?`, body: `${when}${inr(sub.amount_paise)}. ${unpaid ? "The unpaid order is dropped." : "The plan and its payment record are removed for good."} You'll have 10 seconds to undo.`, confirm: "Delete plan", danger: true });
     if (!ok) return;
     withUndo("Deleting the plan…", async () => {
       const r = await (unpaid ? cancelSub : cancelPlan)(sub.id);

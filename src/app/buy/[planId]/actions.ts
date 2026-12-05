@@ -19,7 +19,7 @@ async function createPending(planId: string, branchId: string, method: "upi_qr")
   const { data: open } = await supabase.from("subscriptions").select("id").eq("user_id", user.id).eq("status", "pending");
   const ids = (open ?? []).map((o) => o.id as string);
   if ((await proofUrls(ids)).size) return { error: "You've already sent a payment for your last request — the desk is checking it. You can renew again once they confirm it." } as const;
-  if (ids.length) await adminDb().from("subscriptions").update({ status: "cancelled" }).in("id", ids).eq("status", "pending");
+  if (ids.length) await adminDb().from("subscriptions").delete().in("id", ids).eq("status", "pending");
   const { data, error } = await supabase.rpc("create_pending_subscription", {
     p_plan: planId,
     p_branch: branchId || null,
@@ -40,7 +40,7 @@ export async function startUpi(planId: string, branchId: string) {
   const { data: branch } = await adminDb().from("branches").select("upi_id").eq("id", branchId || "").maybeSingle();
   const upi = branchUpi(branch);
   if (!upi) {
-    await adminDb().from("subscriptions").update({ status: "cancelled" }).eq("id", sub.id).eq("status", "pending");
+    await adminDb().from("subscriptions").delete().eq("id", sub.id).eq("status", "pending");
     return { error: "Online payment isn't set up for this branch yet — please contact us." };
   }
   const ref = sub.id.slice(0, 8).toUpperCase();

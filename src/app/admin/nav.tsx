@@ -112,13 +112,13 @@ export function AdminMobileNav({ groups, logo, footer, switcher }: { groups: Nav
             <Fragment key={it.href}>
             {/* the desk's most-used action sits in the middle of the bar */}
             {i === 2 && (
-              <ScanButton kind="pass" className="relative flex min-h-16 cursor-pointer flex-col items-center justify-center gap-1 text-[11px] font-bold tracking-wide text-chalk uppercase">
+              <ScanButton kind="pass" className="relative flex min-h-16 min-w-0 cursor-pointer flex-col items-center justify-center gap-1 text-[10px] font-bold tracking-tight text-chalk uppercase">
                 <span className="flex size-11 -mt-5 items-center justify-center rounded-full bg-red text-white shadow-lg shadow-red/30"><Icon d={ICONS.scan} /></span>
                 Scan
               </ScanButton>
             )}
             <Link href={it.href} aria-current={active ? "page" : undefined}
-              className={`relative flex min-h-16 flex-col items-center justify-center gap-1 text-[11px] font-bold tracking-wide uppercase ${active ? "text-redtext" : "text-ash"}`}>
+              className={`relative flex min-h-16 min-w-0 flex-col items-center justify-center gap-1 text-[10px] font-bold tracking-tight uppercase ${active ? "text-redtext" : "text-ash"}`}>
               {active && <span className="absolute top-0 h-0.5 w-10 rounded bg-red [view-transition-name:tab-mark]" />}
               <LinkPending className="relative"><Icon d={ICONS[it.icon]} />{badge(it.badge)}</LinkPending>
               {it.label}
@@ -126,7 +126,7 @@ export function AdminMobileNav({ groups, logo, footer, switcher }: { groups: Nav
             </Fragment>
           );
         })}
-        <button type="button" onClick={open} className="relative flex min-h-16 cursor-pointer flex-col items-center justify-center gap-1 text-[11px] font-bold tracking-wide text-ash uppercase">
+        <button type="button" onClick={open} className="relative flex min-h-16 min-w-0 cursor-pointer flex-col items-center justify-center gap-1 text-[10px] font-bold tracking-tight text-ash uppercase">
           <span className="relative"><Icon d={ICONS.menu} />{badge(elsewhere)}</span>
           Menu
         </button>

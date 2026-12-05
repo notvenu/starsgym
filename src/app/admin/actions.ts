@@ -36,11 +36,15 @@ async function profileWa(userId: string, text: (name: string) => string) {
 }
 const memberWa = (userId: string, plan: SoldPlan["plan"], endsOn: string | null | undefined, title: string, note: string, extra = "") =>
   endsOn ? profileWa(userId, (name) => [reminderText(name, plan, endsOn, gymDate(), { title, note }), extra].filter(Boolean).join("\n\n")) : undefined;
-/** A cancelled plan / order: its plan, looked up by the subscription. */
-const cancelWa = async (subId: string, userId: string, title: string, note: string) => {
-  const { data } = await adminDb().from("subscriptions").select("plans(track,duration_days)").eq("id", subId).maybeSingle();
-  return profileWa(userId, (name) => cancelText(name, data?.plans as unknown as SoldPlan["plan"], title, note));
-};
+/** Delete a plan / order in `status` (the row is gone for good): its member and price are logged and its WhatsApp message built from the plan read just before. */
+async function removeSub(subId: string, status: "active" | "pending", me: Profile, log: string, title: string, note: string): Promise<Result> {
+  const { data: row } = await adminDb().from("subscriptions").select("user_id,amount_paise,plans(track,duration_days)").eq("id", subId).eq("status", status).maybeSingle();
+  if (!row) return done("Plan deleted");
+  const { error } = await adminDb().from("subscriptions").delete().eq("id", subId).eq("status", status); // balance_payments go with it (on delete cascade)
+  if (error) return { error: error.message };
+  await logAction(me, log, { memberId: row.user_id, detail: inr(row.amount_paise) });
+  return { ...done("Plan deleted"), wa: await profileWa(row.user_id, (name) => cancelText(name, row.plans as unknown as SoldPlan["plan"], title, note)) };
+}
 /** After a sale: the first plan that's paid and running (a QR order isn't — the desk is shown the QR instead). */
 const saleWa = (userId: string, sold: SoldPlan[], title: string, note: string, extra = "") => {
   const p = sold.find((x) => x.state === "paid");
@@ -136,25 +140,19 @@ async function markPaidRun(_: Result, form: FormData): Promise<Result> {
   return { ...done("Marked paid"), wa };
 }
 
-/** Desk: stop (delete) a paid plan — a mistaken sale, a refund. Staff only for their branch's members; every one is in
- *  the staff log. The payment record stays, as cancelled. */
+/** Desk: delete a paid plan — a mistaken sale, a refund. Staff only for their branch's members; every one is in
+ *  the staff log (the only trace left). */
 export async function cancelPlan(subId: string): Promise<Result> {
   const { supabase, profile: me, branchId } = await requireStaff();
   if (!UUID.test(subId) || !(await sees(supabase, "subscriptions", subId, branchId))) return NOT_YOURS;
-  const { data, error } = await adminDb().from("subscriptions").update({ status: "cancelled" }).eq("id", subId).eq("status", "active").select("user_id,amount_paise").maybeSingle();
-  if (error) return { error: error.message };
-  if (data) await logAction(me, "Cancelled plan", { memberId: data.user_id, detail: inr(data.amount_paise) });
-  return { ...done("Plan deleted"), wa: data ? await cancelWa(subId, data.user_id, "Membership Cancelled", "Your membership has been cancelled.") : undefined };
+  return removeSub(subId, "active", me, "Cancelled plan", "Membership Cancelled", "Your membership has been cancelled.");
 }
 
 /** Desk: drop an unpaid order (staff: their branch's). */
 export async function cancelSub(subId: string): Promise<Result> {
   const { supabase, profile: me, branchId } = await requireStaff();
   if (!UUID.test(subId) || !(await sees(supabase, "subscriptions", subId, branchId))) return NOT_YOURS;
-  const { data, error } = await adminDb().from("subscriptions").update({ status: "cancelled" }).eq("id", subId).eq("status", "pending").select("user_id,amount_paise").maybeSingle();
-  if (error) return { error: error.message };
-  if (data) await logAction(me, "Cancelled order", { memberId: data.user_id, detail: inr(data.amount_paise) });
-  return { ...done("Cancelled"), wa: data ? await cancelWa(subId, data.user_id, "Order Cancelled", "Your membership order has been cancelled — no payment is due.") : undefined };
+  return removeSub(subId, "pending", me, "Cancelled order", "Order Cancelled", "Your membership order has been cancelled — no payment is due.");
 }
 
 /** Desk: take some or all of a part-paid plan's balance. Paying it all off clears it (paid_paise back to null = paid in full);
@@ -522,7 +520,7 @@ async function sellPlans(supabase: Db, me: Profile, userId: string, branchId: st
   // 1. the orders, unpaid
   type Made = { plan: SoldPlan["plan"]; id: string; item: SaleItem; fee: number; adm: number; standard: number; total: number; discounted: boolean; label: string; method?: string; cashPart?: number | null; got?: number | null };
   const made: Made[] = [];
-  const dropAll = () => Promise.all(made.map((m) => adminDb().from("subscriptions").update({ status: "cancelled" }).eq("id", m.id).eq("status", "pending")));
+  const dropAll = () => Promise.all(made.map((m) => adminDb().from("subscriptions").delete().eq("id", m.id).eq("status", "pending")));
   for (const i of items) {
     const [{ data: sub, error }, { data: plan }] = await Promise.all([
       supabase.rpc("create_pending_subscription", { p_plan: i.planId, p_branch: branchId, p_method: pay === "cash" ? "cash" : "upi_qr", p_user: userId }),

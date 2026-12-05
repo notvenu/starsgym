@@ -44,7 +44,7 @@ export default async function MemberPage({ params }: PageProps<"/admin/members/[
   const back = (await cookies()).get("members_view")?.value ?? "";
   const photo = await photoUrl(member.photo_path);
 
-  const plans = (subs.data ?? []) as unknown as Sub[];
+  const plans = ((subs.data ?? []) as unknown as Sub[]).filter((p) => p.status !== "cancelled"); // old cancelled rows (before plans were deleted for good)
   // balances collected at the desk (service key only; until the table exists the query errors and the staff log stands in)
   const subIds = plans.map((p) => p.id);
   const ledger = subIds.length ? await adminDb().from("balance_payments").select("amount_paise,method,at,sub_id").in("sub_id", subIds).order("at", { ascending: false }).limit(40) : null;
@@ -128,10 +128,10 @@ export default async function MemberPage({ params }: PageProps<"/admin/members/[
         {plans.length ? (
           <ul className="divide-y divide-line">
             {plans.map((p) => {
-              const state = p.status === "pending" ? "Awaiting payment" : p.status === "cancelled" ? "Cancelled" : p.ends_on && p.ends_on < today ? "Ended" : p.starts_on && p.starts_on > today ? "Upcoming" : "Active";
+              const state = p.status === "pending" ? "Awaiting payment" : p.ends_on && p.ends_on < today ? "Ended" : p.starts_on && p.starts_on > today ? "Upcoming" : "Active";
               return (
-                <li key={p.id} className="flex flex-wrap items-center gap-3 px-5 py-3">
-                  <span className="min-w-0 flex-1">
+                <li key={p.id} className="flex flex-wrap items-center gap-x-3 gap-y-2.5 px-4 py-3 sm:px-5">
+                  <span className="min-w-0 basis-full sm:flex-1 sm:basis-0">
                     <span className="block font-bold">{planName(p.plans)} · {inr(p.amount_paise)}</span>
                     {p.status === "active" && owed(p) > 0 && <span className="block text-sm font-semibold text-redtext">{inr(p.amount_paise - owed(p))} paid · {inr(owed(p))} due{p.balance_due_on ? ` by ${fullDay(p.balance_due_on)}` : ""}</span>}
                     <span className="block text-sm text-ash">{p.starts_on ? `${fullDay(p.starts_on)} – ${fullDay(p.ends_on!)}` : "Not started"} · {payMethod(p)}</span>
@@ -139,7 +139,7 @@ export default async function MemberPage({ params }: PageProps<"/admin/members/[
                   <span className={`rounded-full border px-3 py-1 text-xs font-bold tracking-wider uppercase ${state === "Active" ? "border-red text-redtext" : state === "Awaiting payment" ? "border-red bg-redwash" : "border-line text-ash"}`}>{state}</span>
                   {p.status === "active" && owed(p) > 0 && <CollectBalance id={p.id} due={owed(p)} />}
                   {p.status === "pending" && <Link href={`/pay/${p.id}`} className="text-sm font-bold text-redtext hover:text-chalk">Take payment</Link>}
-                  {p.status !== "cancelled" && <DeletePlanButton sub={p} unpaid={p.status === "pending"} />}
+                  <DeletePlanButton sub={p} unpaid={p.status === "pending"} />
                   {p.status === "active" && p.starts_on && p.plans.duration_days > 1 && state !== "Ended" && (
                     <EditPlanForm key={`${p.plans.id}-${p.starts_on}-${p.ends_on}-${p.amount_paise}-${p.paid_paise}-${p.balance_due_on}-${p.trainer_id}`} sub={{ ...p, starts_on: p.starts_on }} />
                   )}

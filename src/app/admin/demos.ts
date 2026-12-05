@@ -38,7 +38,7 @@ const members: Step[] = [
 const member: Step[] = [
   { target: "h1", title: "A member's profile", body: "Everything about one person. Use \"← Members\" at the top to return to the list you were on, with the same filter and search." },
   { title: "Their details and actions", body: "Name, phone, branch and photo, with the same action buttons as the list: edit details, edit plan, show pass, call, reset password, cancel plan, WhatsApp. Staff can retake the member's photo here at any time; it doesn't use up the member's own changes." },
-  { target: { panel: "Membership history" }, title: "Membership history", body: "Every plan they've bought: which plan, the dates, the price paid and how. A plan that's still unpaid shows Take payment. \"Delete plan\" removes a wrong entry: a paid one is cancelled but its payment record stays." },
+  { target: { panel: "Membership history" }, title: "Membership history", body: "Every plan they've bought: which plan, the dates, the price paid and how. A plan that's still unpaid shows Take payment. \"Delete plan\" removes a wrong entry: the plan and its payment record are removed." },
   { target: { panel: "Timeline" }, title: "Timeline", body: "Payments, visits and anything the desk did, newest first, including who did it. Read this before you call or change something; it usually explains why a member is asking." },
   { target: { panel: "Attendance" }, title: "Attendance", body: "Their visits over the last 30 days. Good evidence in a chat about renewing: someone who came 20 times will usually renew; someone who came twice may need a nudge instead." },
 ];
